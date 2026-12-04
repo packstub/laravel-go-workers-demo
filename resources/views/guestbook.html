@@ -1,0 +1,44 @@
+{{template "layout" .}}
+
+{{define "title"}}Guestbook{{end}}
+
+{{define "content"}}
+<h1>Guestbook</h1>
+<p class="muted">A Laravel form (CSRF, validation, old input) writing to Cloudflare D1 through Laravel's models. A cron trigger wipes the table and puts the sample entries back every hour.</p>
+
+{{with session "status"}}<p class="status">{{.}}</p>{{end}}
+
+<form method="post" action="/guestbook">
+    {{csrfField}}
+    <label>
+        Name
+        <input name="name" value="{{old "name"}}" maxlength="40" autocomplete="off">
+    </label>
+    {{with error "name"}}<p class="error">{{.}}</p>{{end}}
+    <label>
+        Message
+        <textarea name="message" rows="3" maxlength="280">{{old "message"}}</textarea>
+    </label>
+    {{with error "message"}}<p class="error">{{.}}</p>{{end}}
+    <button type="submit">Sign the guestbook</button>
+</form>
+
+<table>
+    <thead>
+        <tr><th>#</th><th>Name</th><th>Message</th><th>Signed</th></tr>
+    </thead>
+    <tbody>
+    {{range .Entries}}
+        <tr>
+            <td class="muted">{{.ID}}</td>
+            <td>{{.Name}}</td>
+            <td>{{.Message}}</td>
+            <td class="muted" title="{{date "2006-01-02 15:04:05 UTC" .CreatedAt}}">{{forHumans .CreatedAt}}</td>
+        </tr>
+    {{else}}
+        <tr><td colspan="4" class="muted">No entries yet.</td></tr>
+    {{end}}
+    </tbody>
+</table>
+<p class="muted">The newest {{.Limit}} entries. <a href="/">Back</a></p>
+{{end}}

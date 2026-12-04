@@ -1,0 +1,14 @@
+{
+  "name": "laravel-go-workers-demo",
+  "version": "0.0.0",
+  "private": true,
+  "scripts": {
+    "build": "sh scripts/framework.sh && go run github.com/syumai/workers-go/cmd/workers-assets-gen -mode=go && GOOS=js GOARCH=wasm go build -trimpath -ldflags=\"-s -w\" -o ./build/app.wasm .",
+    "dev": "wrangler dev --test-scheduled",
+    "deploy": "wrangler deploy",
+    "framework": "sh scripts/framework.sh"
+  },
+  "devDependencies": {
+    "wrangler": "^4.50.0"
+  }
+}

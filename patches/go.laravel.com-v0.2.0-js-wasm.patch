@@ -1,0 +1,417 @@
+diff --git a/config/env.go b/config/env.go
+index 66fbf40..f10af0a 100644
+--- a/config/env.go
++++ b/config/env.go
+@@ -65,7 +65,8 @@ func readEnvFiles(dir string, files ...string) *Env {
+ 	for _, name := range files {
+ 		path := filepath.Join(dir, name)
+ 		dotenv, err := godotenv.Read(path)
+-		if errors.Is(err, fs.ErrNotExist) {
++		// A platform without files (js/wasm on a Worker) has no .env either.
++		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errors.ErrUnsupported) {
+ 			continue
+ 		}
+ 		if err != nil {
+diff --git a/internal/maintenance/maintenance.go b/internal/maintenance/maintenance.go
+index 16dbaef..1c4837f 100644
+--- a/internal/maintenance/maintenance.go
++++ b/internal/maintenance/maintenance.go
+@@ -53,7 +53,8 @@ func Path(storage string) string {
+ // file. A file that doesn't parse is still down, with the defaults.
+ func Read(path string) (*Mode, error) {
+ 	data, err := os.ReadFile(path)
+-	if errors.Is(err, os.ErrNotExist) {
++	// A platform without files (js/wasm on a Worker) can't be put down.
++	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errors.ErrUnsupported) {
+ 		return nil, nil
+ 	}
+ 	if err != nil {
+diff --git a/process/process_wasm.go b/process/process_wasm.go
+new file mode 100644
+index 0000000..c419cdf
+--- /dev/null
++++ b/process/process_wasm.go
+@@ -0,0 +1,27 @@
++//go:build js || wasip1
++
++package process
++
++import (
++	"context"
++	"errors"
++	"os"
++	"os/exec"
++)
++
++// errUnsupported is returned on WebAssembly, which can't start processes.
++var errUnsupported = errors.New("process: starting processes isn't supported on WebAssembly")
++
++const shellProgram = "sh"
++
++func shell(ctx context.Context, script string) *exec.Cmd {
++	return exec.CommandContext(ctx, "sh", "-c", script)
++}
++
++func prepare(*exec.Cmd) {}
++
++func kill(*exec.Cmd) error { return errUnsupported }
++
++func terminate(*exec.Cmd) error { return errUnsupported }
++
++func signal(*exec.Cmd, os.Signal) error { return errUnsupported }
+diff --git a/queue/redisqueue/redisqueue.go b/queue/redisqueue/redisqueue.go
+index 2629d87..a40214d 100644
+--- a/queue/redisqueue/redisqueue.go
++++ b/queue/redisqueue/redisqueue.go
+@@ -149,10 +149,17 @@ func script(body string) *redis.Script {
+ // [queue.Sizer]. Multiple workers can share a queue safely, and Lua scripts
+ // guarantee that each job is reserved by only one worker at a time.
+ type Driver struct {
+-	client   redis.UniversalClient
++	client   Client
+ 	blockFor time.Duration
+ }
+ 
++// Client is the part of a go-redis client the driver uses: its scripts
++// and BLPOP. A redis.UniversalClient is one.
++type Client interface {
++	redis.Scripter
++	BLPop(ctx context.Context, timeout time.Duration, keys ...string) *redis.StringSliceCmd
++}
++
+ // New returns a [*Driver] backed by client. The caller remains responsible for
+ // closing client.
+ //
+@@ -162,7 +169,7 @@ type Driver struct {
+ // a worker cancels a blocking wait promptly. Redis Cluster clients are
+ // supported when each blocking worker polls a single queue, because a queue's
+ // keys share one hash slot.
+-func New(client redis.UniversalClient, blockFor time.Duration) *Driver {
++func New(client Client, blockFor time.Duration) *Driver {
+ 	return &Driver{client: client, blockFor: blockFor}
+ }
+ 
+diff --git a/redis/cache.go b/redis/cache.go
+index 6266bb8..f46aa5b 100644
+--- a/redis/cache.go
++++ b/redis/cache.go
+@@ -163,10 +163,8 @@ func (s *CacheStore) Forget(ctx context.Context, key string) error {
+ // Flush empties the cache values database. When backed by a Redis Cluster,
+ // Flush runs FLUSHDB on every master node.
+ func (s *CacheStore) Flush(ctx context.Context) error {
+-	if cluster, ok := s.values.(*goredis.ClusterClient); ok {
+-		return cluster.ForEachMaster(ctx, func(ctx context.Context, node *goredis.Client) error {
+-			return node.FlushDB(ctx).Err()
+-		})
++	if flushed, err := flushCluster(ctx, s.values); flushed {
++		return err
+ 	}
+ 
+ 	return s.values.FlushDB(ctx).Err()
+diff --git a/redis/client.go b/redis/client.go
+new file mode 100644
+index 0000000..2b7828e
+--- /dev/null
++++ b/redis/client.go
+@@ -0,0 +1,57 @@
++//go:build !js
++
++package redis
++
++import (
++	"errors"
++	"fmt"
++
++	goredis "github.com/redis/go-redis/v9"
++
++	"go.laravel.com/config"
++)
++
++// newClient returns a client for the server, or for the cluster that it
++// lists. A context that ends stops a command, so a worker told to stop
++// stops waiting for a job, and a request whose client left stops waiting
++// for Redis.
++func newClient(server config.RedisConnection) (Client, error) {
++	if len(server.Cluster) == 0 {
++		options, err := clientOptions(server)
++		if err != nil {
++			return nil, err
++		}
++
++		client := goredis.NewClient(options)
++		client.AddHook(tracingHook{server: serverOf(options), database: options.DB})
++
++		return client, nil
++	}
++
++	switch {
++	case server.URL != "":
++		return nil, errors.New("it sets both URL and Cluster: set one")
++	case server.DB != 0:
++		return nil, fmt.Errorf("it's a cluster with DB %d, but a cluster has only database 0", server.DB)
++	}
++	options, err := goredis.ParseClusterURL(server.Cluster[0])
++	if err != nil {
++		return nil, err
++	}
++	for _, node := range server.Cluster[1:] {
++		other, err := goredis.ParseClusterURL(node)
++		if err != nil {
++			return nil, err
++		}
++		options.Addrs = append(options.Addrs, other.Addrs...)
++	}
++	options.ContextTimeoutEnabled = true
++
++	client := goredis.NewClusterClient(options)
++	client.AddHook(tracingHook{})
++	client.OnNewNode(func(node *goredis.Client) {
++		node.AddHook(nodeHook{node: serverOf(node.Options())})
++	})
++
++	return client, nil
++}
+diff --git a/redis/client_js.go b/redis/client_js.go
+new file mode 100644
+index 0000000..3783435
+--- /dev/null
++++ b/redis/client_js.go
+@@ -0,0 +1,15 @@
++//go:build js
++
++package redis
++
++import (
++	"errors"
++
++	"go.laravel.com/config"
++)
++
++// newClient refuses on js/wasm: a Worker can't open the TCP connection Redis
++// needs, and leaving go-redis's clients out keeps them out of the binary.
++func newClient(config.RedisConnection) (Client, error) {
++	return nil, errors.New("redis isn't available on js/wasm")
++}
+diff --git a/redis/flush.go b/redis/flush.go
+new file mode 100644
+index 0000000..8f7d99e
+--- /dev/null
++++ b/redis/flush.go
+@@ -0,0 +1,22 @@
++//go:build !js
++
++package redis
++
++import (
++	"context"
++
++	goredis "github.com/redis/go-redis/v9"
++)
++
++// flushCluster runs FLUSHDB on every master node when client is a Redis
++// Cluster client, and reports whether it was one.
++func flushCluster(ctx context.Context, client Client) (bool, error) {
++	cluster, ok := client.(*goredis.ClusterClient)
++	if !ok {
++		return false, nil
++	}
++
++	return true, cluster.ForEachMaster(ctx, func(ctx context.Context, node *goredis.Client) error {
++		return node.FlushDB(ctx).Err()
++	})
++}
+diff --git a/redis/flush_js.go b/redis/flush_js.go
+new file mode 100644
+index 0000000..4d52d1c
+--- /dev/null
++++ b/redis/flush_js.go
+@@ -0,0 +1,10 @@
++//go:build js
++
++package redis
++
++import "context"
++
++// flushCluster has no cluster client to look for on js/wasm.
++func flushCluster(context.Context, Client) (bool, error) {
++	return false, nil
++}
+diff --git a/redis/redis.go b/redis/redis.go
+index bef39f3..d6e5afe 100644
+--- a/redis/redis.go
++++ b/redis/redis.go
+@@ -47,7 +47,6 @@ func init() {
+ // backed by a single-node client for a standalone server or a cluster client
+ // for a Redis Cluster, so application code does not need to import go-redis
+ // directly.
+-type Client = goredis.UniversalClient
+ 
+ // Pipeliner queues multiple Redis commands to send in a single round trip
+ // inside [Client.Pipelined] or [Client.TxPipelined].
+@@ -255,51 +254,6 @@ func (c *Connections) Close() error {
+ 	return errors.Join(errs...)
+ }
+ 
+-// newClient returns a client for the server, or for the cluster that it
+-// lists. A context that ends stops a command, so a worker told to stop
+-// stops waiting for a job, and a request whose client left stops waiting
+-// for Redis.
+-func newClient(server config.RedisConnection) (Client, error) {
+-	if len(server.Cluster) == 0 {
+-		options, err := clientOptions(server)
+-		if err != nil {
+-			return nil, err
+-		}
+-
+-		client := goredis.NewClient(options)
+-		client.AddHook(tracingHook{server: serverOf(options), database: options.DB})
+-
+-		return client, nil
+-	}
+-
+-	switch {
+-	case server.URL != "":
+-		return nil, errors.New("it sets both URL and Cluster: set one")
+-	case server.DB != 0:
+-		return nil, fmt.Errorf("it's a cluster with DB %d, but a cluster has only database 0", server.DB)
+-	}
+-	options, err := goredis.ParseClusterURL(server.Cluster[0])
+-	if err != nil {
+-		return nil, err
+-	}
+-	for _, node := range server.Cluster[1:] {
+-		other, err := goredis.ParseClusterURL(node)
+-		if err != nil {
+-			return nil, err
+-		}
+-		options.Addrs = append(options.Addrs, other.Addrs...)
+-	}
+-	options.ContextTimeoutEnabled = true
+-
+-	client := goredis.NewClusterClient(options)
+-	client.AddHook(tracingHook{})
+-	client.OnNewNode(func(node *goredis.Client) {
+-		node.AddHook(nodeHook{node: serverOf(node.Options())})
+-	})
+-
+-	return client, nil
+-}
+-
+ // clientOptions reads the server's URL, with its DB unless the URL names a
+ // database.
+ func clientOptions(server config.RedisConnection) (*goredis.Options, error) {
+diff --git a/redis/universal.go b/redis/universal.go
+new file mode 100644
+index 0000000..a795387
+--- /dev/null
++++ b/redis/universal.go
+@@ -0,0 +1,11 @@
++//go:build !js
++
++package redis
++
++import goredis "github.com/redis/go-redis/v9"
++
++// Client is a go-redis universal client that runs any Redis command. It is
++// backed by a single-node client for a standalone server or a cluster client
++// for a Redis Cluster, so application code does not need to import go-redis
++// directly.
++type Client = goredis.UniversalClient
+diff --git a/redis/universal_js.go b/redis/universal_js.go
+new file mode 100644
+index 0000000..c2e3c99
+--- /dev/null
++++ b/redis/universal_js.go
+@@ -0,0 +1,19 @@
++//go:build js
++
++package redis
++
++import (
++	"context"
++
++	goredis "github.com/redis/go-redis/v9"
++)
++
++// Client is narrower on js/wasm, where no Redis client is ever built:
++// go-redis's UniversalClient names its auto-pipeliner, whose types reach
++// every concrete client and, with html/template's MethodByName, keep each
++// of their hundreds of command methods in the binary.
++type Client interface {
++	goredis.Cmdable
++	Close() error
++	Do(ctx context.Context, args ...any) *goredis.Cmd
++}
+diff --git a/tracing.go b/tracing.go
+index eea3c63..80a461f 100644
+--- a/tracing.go
++++ b/tracing.go
+@@ -7,7 +7,6 @@ import (
+ 	"time"
+ 
+ 	"go.opentelemetry.io/otel/attribute"
+-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+ 	"go.opentelemetry.io/otel/sdk/resource"
+ 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+ 	"go.opentelemetry.io/otel/trace"
+@@ -25,10 +24,7 @@ const tracerScope = "go.laravel.com"
+ func (a *App) startTracing(cfg *config.Config, logger *slog.Logger, own trace.TracerProvider) error {
+ 	provider := own
+ 	if provider == nil && cfg.Tracing.Endpoint != "" {
+-		exporter, err := otlptracehttp.New(context.Background(),
+-			otlptracehttp.WithEndpointURL(cfg.Tracing.Endpoint),
+-			otlptracehttp.WithHeaders(cfg.Tracing.Headers),
+-		)
++		exporter, err := newOTLPExporter(cfg)
+ 		if err != nil {
+ 			return err
+ 		}
+diff --git a/tracing_js.go b/tracing_js.go
+new file mode 100644
+index 0000000..d8c0d88
+--- /dev/null
++++ b/tracing_js.go
+@@ -0,0 +1,17 @@
++//go:build js
++
++package laravel
++
++import (
++	"errors"
++
++	sdktrace "go.opentelemetry.io/otel/sdk/trace"
++
++	"go.laravel.com/config"
++)
++
++// newOTLPExporter refuses on WebAssembly: the OTLP exporter (and the protobuf
++// it brings) is left out of the build. Pass Options.TracerProvider instead.
++func newOTLPExporter(*config.Config) (sdktrace.SpanExporter, error) {
++	return nil, errors.New("laravel: the OTLP exporter isn't built for js/wasm; set Options.TracerProvider")
++}
+diff --git a/tracing_otlp.go b/tracing_otlp.go
+new file mode 100644
+index 0000000..f7602ad
+--- /dev/null
++++ b/tracing_otlp.go
+@@ -0,0 +1,20 @@
++//go:build !js
++
++package laravel
++
++import (
++	"context"
++
++	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
++	sdktrace "go.opentelemetry.io/otel/sdk/trace"
++
++	"go.laravel.com/config"
++)
++
++// newOTLPExporter sends spans to the OTLP endpoint that config.Tracing names.
++func newOTLPExporter(cfg *config.Config) (sdktrace.SpanExporter, error) {
++	return otlptracehttp.New(context.Background(),
++		otlptracehttp.WithEndpointURL(cfg.Tracing.Endpoint),
++		otlptracehttp.WithHeaders(cfg.Tracing.Headers),
++	)
++}

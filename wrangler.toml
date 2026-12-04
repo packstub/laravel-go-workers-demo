@@ -1,0 +1,29 @@
+name = "laravel-go-workers-demo"
+main = "build/worker.mjs"
+compatibility_date = "2026-11-01"
+workers_dev = true
+preview_urls = false
+
+[build]
+command = "npm run build"
+
+[vars]
+APP_NAME = "Laravel Go on Workers"
+APP_ENV = "production"
+APP_DEBUG = "false"
+APP_URL = "https://laravel-go-workers-demo.xlite.workers.dev"
+# The guestbook's database: a d1:// URL names the D1 binding below (app/d1).
+DATABASE_URL = "d1://DB"
+# APP_KEY is a secret: `npx wrangler secret put APP_KEY` (locally it comes from .dev.vars).
+
+# Create it with `npx wrangler d1 create laravel-go-workers-demo`, put the id here, then
+# `npx wrangler d1 migrations apply DB --remote` (`--local` for `wrangler dev`).
+[[d1_databases]]
+binding = "DB"
+database_name = "laravel-go-workers-demo"
+database_id = "e4232ba3-8624-416e-96c2-ea1fcac81bfb"
+migrations_dir = "migrations"
+
+# Every hour, on the hour: wipe the guestbook and reseed it (main.go, guestbook.Reset).
+[triggers]
+crons = ["0 * * * *"]
